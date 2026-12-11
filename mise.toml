@@ -1,0 +1,53 @@
+[tools]
+python = "3.12.12"
+uv = "latest"
+
+[env]
+_.file = ".env"
+
+[tasks.sync]
+description = "同步依赖"
+run = "uv sync --frozen"
+
+[tasks.dev]
+description = "本地启动 schwab-api"
+depends = ["sync"]
+run = "uv run --no-sync python -m schwab_api.main"
+
+[tasks.test]
+description = "运行离线单测"
+depends = ["sync"]
+run = "uv run --no-sync pytest -q"
+
+[tasks.lint]
+description = "运行 ruff 静态与格式检查"
+run = [
+  "uvx ruff@0.15.4 check .",
+  "uvx ruff@0.15.4 format --check .",
+]
+
+[tasks.check]
+description = "运行锁文件校验、lint 与单测"
+run = [
+  "uv lock --check",
+  { tasks = ["lint", "test"] },
+]
+
+[tasks.docker-build]
+description = "构建 Docker 镜像（可通过 IMAGE_REPO 覆盖仓库前缀）"
+run = '''
+set -eu
+repo="${IMAGE_REPO:-ghcr.io/niyoh120}"
+sha="$(git rev-parse --short HEAD)"
+docker build -t "${repo}/schwab-api:latest" -t "${repo}/schwab-api:${sha}" .
+'''
+
+[tasks.docker-push]
+description = "推送 Docker 镜像"
+run = '''
+set -eu
+repo="${IMAGE_REPO:-ghcr.io/niyoh120}"
+sha="$(git rev-parse --short HEAD)"
+docker push "${repo}/schwab-api:latest"
+docker push "${repo}/schwab-api:${sha}"
+'''

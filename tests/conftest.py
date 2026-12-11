@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import pytest
 from fastapi.testclient import TestClient
+from schwab_fakes import make_config
+
 from schwab_api.main import create_app
 from schwab_api.store import TokenStore
-from schwab_fakes import make_config
 
 
 @pytest.fixture()

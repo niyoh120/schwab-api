@@ -7,8 +7,9 @@ import sqlite3
 
 import pytest
 from cryptography.fernet import Fernet
-from schwab_api.store import TokenRow, TokenStore
 from schwabdev.tokens import Tokens
+
+from schwab_api.store import TokenRow, TokenStore
 
 APP_KEY = "A" * 32  # schwabdev requires even length, combined >= 32 chars
 APP_SECRET = "S" * 32

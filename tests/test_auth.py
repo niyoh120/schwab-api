@@ -6,9 +6,10 @@ import datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from schwab_fakes import APP_KEY, CALLBACK_URL, make_config, make_row
+
 from schwab_api import auth as auth_module
 from schwab_api.main import create_app
-from schwab_fakes import APP_KEY, CALLBACK_URL, make_config, make_row
 
 TOKEN_RESPONSE = {
     "access_token": "at-new",
@@ -266,6 +267,7 @@ def test_get_redirect_exchange_failure_shows_schwab_error(client, exchange_fail)
 def test_start_reports_auto_redirect_mode(config, store, client):
     config = make_config(callback_url="https://schwab.example.com/api/v1/auth/redirect")
     from fastapi.testclient import TestClient
+
     from schwab_api.main import create_app
 
     with TestClient(create_app(config=config, store=store)) as c:

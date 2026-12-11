@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import pytest
+
 from schwab_api.config import MAX_KEEPALIVE_INTERVAL_HOURS, Config
 
 
