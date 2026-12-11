@@ -1,4 +1,4 @@
-"""Service configuration from ``FA_SCHWAB_*`` environment variables."""
+"""Service configuration from ``SCHWAB_*`` environment variables."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from typing import Mapping
 
-ENV_PREFIX = "FA_SCHWAB_"
+ENV_PREFIX = "SCHWAB_"
 
 DEFAULT_CALLBACK_URL = "https://127.0.0.1"
 DEFAULT_TOKENS_DB = "~/.schwabdev/tokens.db"

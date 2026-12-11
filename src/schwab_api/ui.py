@@ -129,7 +129,7 @@ function render(status) {
   const badge = $("badge"), detail = $("detail");
   if (!status.credentials_configured) {
     badge.className = "badge bad"; badge.textContent = "未配置凭据";
-    detail.textContent = "需要设置 FA_SCHWAB_APP_KEY / FA_SCHWAB_APP_SECRET 环境变量（补齐后才能重新授权）。";
+    detail.textContent = "需要设置 SCHWAB_APP_KEY / SCHWAB_APP_SECRET 环境变量（补齐后才能重新授权）。";
   } else if (!status.authenticated) {
     badge.className = "badge bad"; badge.textContent = "未认证";
     detail.textContent = "完成下方两步授权后即可使用数据接口。";

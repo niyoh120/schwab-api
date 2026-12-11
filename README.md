@@ -1,6 +1,6 @@
 # schwab-api
 
-独立的 Schwab Trader API 数据服务（FastAPI）：统一对外提供 Schwab 市场数据 REST 接口（OpenBB 风格路由），内置 OAuth 授权单页 UI 与 refresh token 轮换感知定时保活。本服务是 `FA_SCHWAB_*` 凭据与 token 的**唯一持有者**，其他服务一律通过 HTTP 访问。
+独立的 Schwab Trader API 数据服务（FastAPI）：统一对外提供 Schwab 市场数据 REST 接口（OpenBB 风格路由），内置 OAuth 授权单页 UI 与 refresh token 轮换感知定时保活。本服务是 `SCHWAB_*` 凭据与 token 的**唯一持有者**，其他服务一律通过 HTTP 访问。
 
 ## 为什么要独立服务
 
@@ -11,19 +11,19 @@
 ## Schwab App 申请（一次性）
 
 1. 到 [developer.schwabapi.com](https://developer.schwabapi.com) 注册并创建 App。
-2. Callback URL 填 `https://127.0.0.1`（https、无尾斜杠，与本服务 `FA_SCHWAB_CALLBACK_URL` 完全一致）。
+2. Callback URL 填 `https://127.0.0.1`（https、无尾斜杠，与本服务 `SCHWAB_CALLBACK_URL` 完全一致）。
 3. 同时勾选 **Market Data Production** 与 **Accounts and Trading Production** 产品。
-4. 等 App 状态变为 **Ready For Use**，记下 App key（`FA_SCHWAB_APP_KEY`）与 App secret（`FA_SCHWAB_APP_SECRET`）。
+4. 等 App 状态变为 **Ready For Use**，记下 App key（`SCHWAB_APP_KEY`）与 App secret（`SCHWAB_APP_SECRET`）。
 
 ## 快速开始
 
 ```bash
 # 本地运行（默认 127.0.0.1:8010）
-export FA_SCHWAB_APP_KEY=... FA_SCHWAB_APP_SECRET=...
-mise run schwab-api
+export SCHWAB_APP_KEY=... SCHWAB_APP_SECRET=...
+mise run dev
 
 # 或 Docker
-mise run docker-build-schwab-api
+mise run docker-build
 ```
 
 打开 `http://127.0.0.1:8010/` 完成授权，两种方式任选：
@@ -31,7 +31,7 @@ mise run docker-build-schwab-api
 **方式 A：浏览器自动回调（有 https 域名/证书时推荐）**
 
 1. Schwab App 注册的 Callback URL 填 `https://<你的域名>/api/v1/auth/redirect`（https、与配置完全一致）；
-2. `FA_SCHWAB_CALLBACK_URL=https://<你的域名>/api/v1/auth/redirect`；
+2. `SCHWAB_CALLBACK_URL=https://<你的域名>/api/v1/auth/redirect`；
 3. 反向代理把该路径转发到 `127.0.0.1:8010`；
 4. UI 点登录 → Schwab 登录同意后浏览器直接落在本服务端点，自动完成交换并显示结果。
 
@@ -49,15 +49,15 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `FA_SCHWAB_APP_KEY` | 必填 | Schwab App key |
-| `FA_SCHWAB_APP_SECRET` | 必填 | Schwab App secret |
-| `FA_SCHWAB_CALLBACK_URL` | `https://127.0.0.1` | 必须与 App 注册的回调一致；https 开头、无尾斜杠 |
-| `FA_SCHWAB_TOKENS_DB` | `~/.schwabdev/tokens.db` | token sqlite 路径（容器内挂 `/data/tokens.db`） |
-| `FA_SCHWAB_TOKENS_ENCRYPTION` | 空 | 可选 Fernet key，token 落盘加密（`enc:` 前缀，与 schwabdev 兼容） |
-| `FA_SCHWAB_HOST` | `127.0.0.1` | 监听地址；容器内运行需设 `0.0.0.0`，对外暴露面由端口映射限制 |
-| `FA_SCHWAB_PORT` | `8010` | 监听端口 |
-| `FA_SCHWAB_API_KEY` | 空 | 可选；设置后 9 个数据接口要求 `X-API-Key` 头，auth/status/health 豁免 |
-| `FA_SCHWAB_KEEPALIVE_INTERVAL_HOURS` | `0.4` | 保活轮换周期（小时）；上限 0.4，配置更长会在启动时报错（Schwab 拒绝空闲超过 ~30min 的 refresh token，实测 12h 周期首次轮换即 `invalid_grant`） |
+| `SCHWAB_APP_KEY` | 必填 | Schwab App key |
+| `SCHWAB_APP_SECRET` | 必填 | Schwab App secret |
+| `SCHWAB_CALLBACK_URL` | `https://127.0.0.1` | 必须与 App 注册的回调一致；https 开头、无尾斜杠 |
+| `SCHWAB_TOKENS_DB` | `~/.schwabdev/tokens.db` | token sqlite 路径（容器内挂 `/data/tokens.db`） |
+| `SCHWAB_TOKENS_ENCRYPTION` | 空 | 可选 Fernet key，token 落盘加密（`enc:` 前缀，与 schwabdev 兼容） |
+| `SCHWAB_HOST` | `127.0.0.1` | 监听地址；容器内运行需设 `0.0.0.0`，对外暴露面由端口映射限制 |
+| `SCHWAB_PORT` | `8010` | 监听端口 |
+| `SCHWAB_API_KEY` | 空 | 可选；设置后 9 个数据接口要求 `X-API-Key` 头，auth/status/health 豁免 |
+| `SCHWAB_KEEPALIVE_INTERVAL_HOURS` | `0.4` | 保活轮换周期（小时）；上限 0.4，配置更长会在启动时报错（Schwab 拒绝空闲超过 ~30min 的 refresh token，实测 12h 周期首次轮换即 `invalid_grant`） |
 
 ## API
 
@@ -142,7 +142,7 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 ### 保活
 
 - ~~首次轮换实测：授权后 keepalive 触发 `refresh_token` grant，refresh TTL 重置回 604,764s（≈7.0 天）、`last_error` 空、期间数据接口连续可用——schwabdev 7 天强制重授权缺陷确认修复~~。**该结论已推翻**：当时读到的 TTL 是本服务自己写入的本地时间戳（自我证实），与 Schwab 服务端状态无关。
-- **2026-09 修正实测**：默认 12h 周期下，重新授权后 ≤12h 即出现 `refresh-token rotation failed: ... invalid_grant`（第一次轮换就失败）——刷新空闲超过 ~30min 窗口后链已死。改为 `FA_SCHWAB_KEEPALIVE_INTERVAL_HOURS=0.4` 后稳定运行。
+- **2026-09 修正实测**：默认 12h 周期下，重新授权后 ≤12h 即出现 `refresh-token rotation failed: ... invalid_grant`（第一次轮换就失败）——刷新空闲超过 ~30min 窗口后链已死。改为 `SCHWAB_KEEPALIVE_INTERVAL_HOURS=0.4` 后稳定运行。
 - **7 天死线后续实证**：0.4h 保温周期运行稳定一段时间后，整条链在授权后约 7 天仍失效——与 Schwab 客服确认及社区共识一致：存在锚定最后登录的绝对死线，轮换无法延长，到期前必须人工重新登录。监控以 status 的 `chain_expires_at` 为准。
 - 运维含义：监控盯 `/api/v1/status` 的 `keepalive.chain_dead` 与 `seconds_since_refresh`（距上次成功轮换秒数，应始终 < 0.4h × 3600 + 抖动余量；为 `None` 表示刚授权尚未轮换过，属正常）；重授权倒计时盯 `chain_expires_at` / `chain_expiring_soon`；`expires_at` 字段已修正为真实过期时刻。
 
@@ -150,15 +150,11 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 
 见 [compose.example.yml](./compose.example.yml)：挂载 token 目录后，授权一次、重启无需再授权；healthcheck 走 `/healthz`（slim 镜像无 curl，用 python urllib）。
 
-## 回滚
-
-本服务零共享包依赖（仅 uv workspace 成员）：下线容器/进程 + 从 `pyproject.toml` workspace members 移除即完全回退，其余服务数据面回到现状。
-
 ## 开发
 
 ```bash
-uv run --package schwab-api pytest services/schwab-api/tests -q   # 服务测试
-uvx ruff check services/schwab-api && uvx ruff format --check services/schwab-api
+mise run test    # 服务测试（等价于 uv run pytest -q）
+mise run check   # uv lock --check + ruff check/format + pytest
 ```
 
 测试关键哨兵：`tests/test_store.py` 用 `schwabdev.Tokens` 直接加载本服务写入的 token 库（锁 `schwabdev>=4,<5`，schema 兼容回归）；`tests/test_keepalive.py` 回归轮换后 `refresh_token_issued == now`、失败回滚、`invalid_grant` 链死亡快速失败与超时拉满周期路径；`tests/test_schwab_config.py` 回归保活周期上界校验；`tests/test_auth.py` 回归链死亡时 409 门放行与重授权复位 `chain_dead`。

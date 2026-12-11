@@ -12,9 +12,9 @@ from schwab_api.config import MAX_KEEPALIVE_INTERVAL_HOURS, Config
 
 
 def make_env(interval: str | None = None) -> dict[str, str]:
-    env = {"FA_SCHWAB_APP_KEY": "k", "FA_SCHWAB_APP_SECRET": "s"}
+    env = {"SCHWAB_APP_KEY": "k", "SCHWAB_APP_SECRET": "s"}
     if interval is not None:
-        env["FA_SCHWAB_KEEPALIVE_INTERVAL_HOURS"] = interval
+        env["SCHWAB_KEEPALIVE_INTERVAL_HOURS"] = interval
     return env
 
 
@@ -47,3 +47,8 @@ def test_negative_interval_rejected():
 def test_non_numeric_interval_rejected():
     with pytest.raises(ValueError, match="must be a number"):
         Config.from_env(make_env("abc"))
+
+
+def test_legacy_fa_prefix_ignored():
+    config = Config.from_env({"FA_SCHWAB_APP_KEY": "k", "FA_SCHWAB_APP_SECRET": "s"})
+    assert not config.credentials_configured

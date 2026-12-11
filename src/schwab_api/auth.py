@@ -230,7 +230,7 @@ def start_authorization(request: Request, force: bool = False) -> dict:
     config, store, _, runtime = _deps(request)
     chain_dead = bool(runtime and runtime.chain_dead)
     if not config.credentials_configured:
-        raise HTTPException(status_code=503, detail="FA_SCHWAB_APP_KEY/APP_SECRET are not configured")
+        raise HTTPException(status_code=503, detail="SCHWAB_APP_KEY/APP_SECRET are not configured")
     row = store.read()
     if row is not None and not force and not chain_dead and refresh_token_alive(row):
         raise HTTPException(
