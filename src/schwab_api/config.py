@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Mapping
@@ -17,6 +18,10 @@ DEFAULT_PORT = 8010
 #: 则链持续可用。默认与上限都取实测验证过的 0.4h（留 ~6min 给锁竞争与调度抖动）。
 MAX_KEEPALIVE_INTERVAL_HOURS = 0.4
 DEFAULT_KEEPALIVE_INTERVAL_HOURS = MAX_KEEPALIVE_INTERVAL_HOURS
+#: Candle cache location: relative paths resolve against the process CWD.
+DEFAULT_CACHE_DIR = "cache"
+#: Candle cache size cap in MB; 0 disables caching entirely.
+DEFAULT_CACHE_MAX_MB = 1024.0
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,8 @@ class Config:
     port: int
     api_key: str | None
     keepalive_interval_hours: float
+    cache_dir: str
+    cache_max_mb: float
 
     @property
     def credentials_configured(self) -> bool:
@@ -71,6 +78,22 @@ class Config:
                 "once it idles past ~30min (access-token TTL), so longer cycles fail at runtime"
             )
 
+        cache_dir_raw = get("CACHE_DIR") or DEFAULT_CACHE_DIR
+        # Resolve to an absolute path at load time so later chdir cannot move the cache.
+        cache_dir = os.path.abspath(os.path.expanduser(cache_dir_raw))
+
+        cache_max_mb_raw = get("CACHE_MAX_MB")
+        try:
+            cache_max_mb = float(cache_max_mb_raw) if cache_max_mb_raw else DEFAULT_CACHE_MAX_MB
+        except ValueError as e:
+            raise ValueError(f"{ENV_PREFIX}CACHE_MAX_MB must be a number") from e
+        # float() also accepts nan/inf — reject them explicitly: nan would silently
+        # disable the cache, inf would make it unbounded.
+        if not math.isfinite(cache_max_mb):
+            raise ValueError(f"{ENV_PREFIX}CACHE_MAX_MB must be a finite number")
+        if cache_max_mb < 0:
+            raise ValueError(f"{ENV_PREFIX}CACHE_MAX_MB must be >= 0 (0 disables the candle cache)")
+
         return cls(
             app_key=app_key,
             app_secret=app_secret,
@@ -81,4 +104,6 @@ class Config:
             port=port,
             api_key=get("API_KEY"),
             keepalive_interval_hours=interval,
+            cache_dir=cache_dir,
+            cache_max_mb=cache_max_mb,
         )

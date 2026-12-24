@@ -4,6 +4,8 @@
 #   SCHWAB_CALLBACK_URL                  默认 https://127.0.0.1，需与 App 注册一致
 #   SCHWAB_TOKENS_ENCRYPTION             可选 Fernet key
 #   SCHWAB_API_KEY                       可选，设置后数据接口需带 X-API-Key
+# 环境变量
+#   SCHWAB_CACHE_DIR / SCHWAB_CACHE_MAX_MB  可选，K 线缓存目录与上限（见 README）
 services:
   schwab-api:
     image: ghcr.io/niyoh120/schwab-api:latest
@@ -23,6 +25,9 @@ services:
       SCHWAB_TOKENS_ENCRYPTION: ${SCHWAB_TOKENS_ENCRYPTION:-}
       SCHWAB_API_KEY: ${SCHWAB_API_KEY:-}
       SCHWAB_KEEPALIVE_INTERVAL_HOURS: ${SCHWAB_KEEPALIVE_INTERVAL_HOURS:-0.4}
+      # K 线 DuckDB 缓存：目录随 /data 卷持久化，0 = 禁用缓存
+      SCHWAB_CACHE_DIR: /data/cache
+      SCHWAB_CACHE_MAX_MB: ${SCHWAB_CACHE_MAX_MB:-1024}
     volumes:
       # token 落盘目录：授权一次后重启容器无需重新授权
       - ${SCHWAB_DATA_DIR:-./schwab-api-data}:/data

@@ -14,6 +14,7 @@ import requests
 import schwabdev
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from . import cache as cache_mod
 from .client import ClientBuildError, ClientManager, NotAuthenticatedError
 
 _UTC = datetime.timezone.utc
@@ -131,6 +132,11 @@ def _parse_date_only(value: str, name: str) -> str:
     return _parse_instant(value, name).date().isoformat()
 
 
+def _cache(request: Request) -> cache_mod.CandleCache | None:
+    """Optional candle cache; None when disabled (max_mb=0) or open failed."""
+    return getattr(request.app.state, "candle_cache", None)
+
+
 def _validate_choice(value: str | None, name: str, choices: frozenset[str]) -> str | None:
     if value is not None and value not in choices:
         raise HTTPException(status_code=422, detail=f"{name} must be one of {sorted(choices)}")
@@ -156,6 +162,7 @@ def get_quote(
 
 @router.get("/equity/price/historical")
 def get_historical(
+    request: Request,
     symbol: str,
     interval: str,
     start: str | None = None,
@@ -168,21 +175,71 @@ def get_historical(
     `start`/`end` accept ISO dates (midnight UTC) or datetimes. Schwab caps any
     single response at 40,000 candles (≈33 trading days of minute bars) and
     silently truncates from the oldest side — page long windows with `start`.
+
+    Fully closed periods (see README) are served from a local DuckDB cache and
+    merged with the live tail; `X-Cache` reports HIT/PARTIAL/MISS/BYPASS.
     """
     if interval not in INTERVAL_MAP:
         raise HTTPException(status_code=422, detail=f"interval must be one of {sorted(INTERVAL_MAP)}")
     extra = INTERVAL_MAP[interval]
     start_dt = _parse_instant(start, "start") if start else None
     end_dt = _parse_instant(end, "end") if end else None
-    return _proxy(
-        lambda: client.price_history(
+    cache = _cache(request)
+    if cache is None or not cache.enabled or start_dt is None:
+        # Cache disabled (max_mb=0) or no `start`: today's exact behavior.
+        return _proxy(
+            lambda: client.price_history(
+                symbol=symbol,
+                startDate=start_dt,
+                endDate=end_dt,
+                needExtendedHoursData=extended,
+                **extra,
+            )
+        )
+
+    def _fetch(startDate: datetime.datetime, endDate: datetime.datetime | None) -> requests.Response:
+        # Pass `symbol`/`extended` exactly as received; only the window differs
+        # between fills (identical call on the BYPASS passthrough paths).
+        return client.price_history(
             symbol=symbol,
-            startDate=start_dt,
-            endDate=end_dt,
+            startDate=startDate,
+            endDate=endDate,
             needExtendedHoursData=extended,
             **extra,
         )
-    )
+
+    def _fetch_daily(startDate: datetime.datetime, endDate: datetime.datetime) -> requests.Response:
+        return client.price_history(
+            symbol=symbol,
+            startDate=startDate,
+            endDate=endDate,
+            needExtendedHoursData=False,
+            periodType="year",
+            frequencyType="daily",
+            frequency=1,
+        )
+
+    return cache_mod.serve_historical(cache, _fetch, _fetch_daily, symbol, interval, extended, start_dt, end_dt)
+
+
+@router.delete("/cache")
+def purge_cache(
+    request: Request,
+    symbol: str | None = None,
+) -> dict:
+    """Purge candle-cache coverage days for `symbol` (uppercased), or everything when omitted.
+
+    An empty `symbol` is rejected with 422 (guard against accidental full
+    purge — omit the parameter entirely to purge everything). No-op JSON
+    response when caching is disabled; X-API-Key gate applies via the router
+    dependency. Returns the number of coverage days deleted.
+    """
+    if symbol == "":
+        raise HTTPException(status_code=422, detail="symbol must be a non-empty symbol or omitted (omit to purge all)")
+    cache = _cache(request)
+    if cache is None or not cache.enabled:
+        return {"deleted_days": 0, "caching_enabled": False}
+    return {"deleted_days": cache.purge(symbol), "caching_enabled": True}
 
 
 @router.get("/equity/search")

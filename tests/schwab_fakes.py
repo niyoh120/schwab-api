@@ -30,6 +30,8 @@ def make_config(**overrides) -> Config:
         port=8010,
         api_key=None,
         keepalive_interval_hours=0.4,
+        cache_dir="~/.schwabdev-test-unreachable/cache",
+        cache_max_mb=0.0,
     )
     kwargs.update(overrides)
     return Config(**kwargs)

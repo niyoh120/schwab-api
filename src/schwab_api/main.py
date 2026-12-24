@@ -14,6 +14,7 @@ from . import __version__
 from .api import router as api_router
 from .auth import router as auth_router
 from .auth import status_payload
+from .cache import CandleCache
 from .client import ClientManager
 from .config import Config
 from .keepalive import RuntimeState, run_loop
@@ -25,9 +26,21 @@ from .ui import router as ui_router
 logger = logging.getLogger(__name__)
 
 
+def _open_candle_cache(config: Config) -> CandleCache | None:
+    """Open the DuckDB candle cache; None keeps the service cacheless (log + degrade)."""
+    if config.cache_max_mb <= 0:
+        return None
+    try:
+        return CandleCache(config.cache_dir, config.cache_max_mb)
+    except Exception as e:
+        logger.error("candle cache disabled: failed to open %s: %s", config.cache_dir, e)
+        return None
+
+
 def create_app(config: Config | None = None, store: TokenStore | None = None) -> FastAPI:
     config = config or Config.from_env()
     store = store or TokenStore(config.tokens_db, config.tokens_encryption)
+    candle_cache = _open_candle_cache(config)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -46,7 +59,12 @@ def create_app(config: Config | None = None, store: TokenStore | None = None) ->
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             # 上游 streamer 先于 keepalive 关闭：LOGOUT 要用还有效的 token。
-            await app.state.stream_hub.shutdown()
+            # cache.close() 放在 finally：即使 stream_hub.shutdown() 抛错也必然落盘关闭。
+            try:
+                await app.state.stream_hub.shutdown()
+            finally:
+                if candle_cache is not None:
+                    candle_cache.close()
 
     app = FastAPI(title="schwab-api", version=__version__, lifespan=lifespan)
     app.state.config = config
@@ -55,6 +73,8 @@ def create_app(config: Config | None = None, store: TokenStore | None = None) ->
     app.state.runtime = RuntimeState()
     # 懒启动：只有第一个下游订阅到来时才连 Schwab streamer。
     app.state.stream_hub = StreamHub(lambda: app.state.clients)
+    # None disables the candle cache entirely (config max_mb=0 or open failed).
+    app.state.candle_cache = candle_cache
 
     app.include_router(auth_router)
     app.include_router(api_router)

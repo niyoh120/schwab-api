@@ -56,7 +56,9 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 | `SCHWAB_TOKENS_ENCRYPTION` | 空 | 可选 Fernet key，token 落盘加密（`enc:` 前缀，与 schwabdev 兼容） |
 | `SCHWAB_HOST` | `127.0.0.1` | 监听地址；容器内运行需设 `0.0.0.0`，对外暴露面由端口映射限制 |
 | `SCHWAB_PORT` | `8010` | 监听端口 |
-| `SCHWAB_API_KEY` | 空 | 可选；设置后 9 个数据接口与 2 个流式接口要求 `X-API-Key` 头，auth/status/health 豁免 |
+| `SCHWAB_API_KEY` | 空 | 可选；设置后 9 个数据接口、缓存清除接口与 2 个流式接口要求 `X-API-Key` 头，auth/status/health 豁免 |
+| `SCHWAB_CACHE_DIR` | `<cwd>/cache` | K 线 DuckDB 缓存目录（相对路径按进程 CWD 解析为绝对路径，支持 `~`）；`SCHWAB_CACHE_MAX_MB=0` 时不开库 |
+| `SCHWAB_CACHE_MAX_MB` | `1024` | 缓存大小上限（MB，按 candle 行数 × 每行估算 144 字节计）；`0` 完全禁用缓存（历史接口行为与从前完全一致）；负数/非数字启动即报错 |
 | `SCHWAB_KEEPALIVE_INTERVAL_HOURS` | `0.4` | 保活轮换周期（小时）；上限 0.4，配置更长会在启动时报错（Schwab 拒绝空闲超过 ~30min 的 refresh token，实测 12h 周期首次轮换即 `invalid_grant`） |
 
 ## API
@@ -66,7 +68,7 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 | 端点 | 说明 |
 |---|---|
 | `GET /api/v1/equity/price/quote?symbols=&fields=&indicative=` | 实时/延时报价，symbols 逗号分隔 |
-| `GET /api/v1/equity/price/historical?symbol=&interval=&start=&end=&extended=` | K 线；interval ∈ `1m 5m 10m 15m 30m 1d 1w 1M`；start/end 为 ISO 日期或日期时间（裸日期按 UTC 午夜，转 epoch ms） |
+| `GET /api/v1/equity/price/historical?symbol=&interval=&start=&end=&extended=` | K 线；interval ∈ `1m 5m 10m 15m 30m 1d 1w 1M`；start/end 为 ISO 日期或日期时间（裸日期按 UTC 午夜，转 epoch ms）；完全封闭时段走本地 DuckDB 缓存（见下节），响应头 `X-Cache: HIT/PARTIAL/MISS/BYPASS` |
 | `GET /api/v1/equity/search?symbol=&projection=` | 代码搜索（symbol-search / desc-search / …） |
 | `GET /api/v1/equity/fundamental?symbol=` | 基本面（projection=fundamental） |
 | `GET /api/v1/equity/cusip?cusip=` | CUSIP 查询 |
@@ -115,6 +117,20 @@ async with websockets.connect('ws://127.0.0.1:8010/api/v1/stream/ws') as ws:
 | `POST /api/v1/auth/start?force=` | 返回 authorize URL；已有有效 token 时 409；响应含 auto_redirect 标志 |
 | `POST /api/v1/auth/callback` | body `{"callback": "完整回调 URL 或原始 code"}`，交换失败透传 Schwab 错误 |
 | `GET /api/v1/auth/redirect` | 浏览器自动回调落点（`?code=`），立即交换并返回结果页 |
+| `DELETE /api/v1/cache?symbol=` | 手动清除 K 线缓存：带 `symbol` 只清该标的（大小写不敏感，含其全部 interval/extended 数据；**空字符串会 422 报错**，防止误清全部），省略参数则清空全部；返回 `{"deleted_days": N, "caching_enabled": true}`（删除的覆盖天数）。受与数据接口相同的 `X-API-Key` 门保护；缓存禁用时幂等 no-op，返回 `{"deleted_days": 0, "caching_enabled": false}` |
+
+## K 线本地缓存（DuckDB）
+
+`GET /api/v1/equity/price/historical` 在带 `start` 参数时，对**完全封闭的时段**启用本地 DuckDB 缓存（`<SCHWAB_CACHE_DIR>/candles.duckdb`）；未带 `start`（或 `SCHWAB_CACHE_MAX_MB=0`、缓存库打开失败）时行为与从前逐字节一致，响应无 `X-Cache` 头。
+
+- **粒度**：(symbol 大写, interval, extended 三态 distinct——不传/true/false 各自独立)，美东（America/New_York）自然日。不同 key 之间永不共享缓存数据。
+- **只缓存完全封闭的时段**：分钟线与日线只缓存「今天（NY）之前」的日期；weekly 不缓存当前周（自本周一起）；monthly 不缓存当前月（自本月 1 日起）。未封闭的尾部每次请求都实时拉取 Schwab，绝不落库。
+- **响应合成**：缓存 + 补拉 + 实时尾段按 datetime 去重合并、升序排序、过滤到 `[start, end]`，仍保持 Schwab 原始 JSON 形状（`candles`/`symbol`/`empty`）。`X-Cache`：`HIT` 全部命中（同一 NY 日内重复请求零 Schwab 数据调用，仅拆股校验可能每日一次）、`MISS` 首次冷启动、`PARTIAL` 命中部分日期只补拉缺口、`BYPASS` 无可缓存区间 / 拆股校验失败 / 上游错误透传。
+- **零成交日**（周末/节假日）也记为已覆盖，不重复补拉。
+- **补拉分块**：分钟 interval 按连续日段分组、每段 ≤ 20 个自然日一次 Schwab 调用（40,000 根 candle 硬上限内）；任一 Schwab 调用失败则本次什么都不落库，错误按原有 `_proxy` 映射透传（422/502/上游状态码）。
+- **LRU 淘汰**：缓存大小按 candle 行数 × 每行估算 144 字节计（含 OHLCV+时间戳+键列与 DuckDB 行开销的保守取整）；超过 `SCHWAB_CACHE_MAX_MB` 时按「最近访问」从最旧开始整行淘汰（键为 symbol+interval+extended+day，**绝不波及共享同一日期的其它键**），直到 ≤ 上限的 90%。命中缓存会刷新对应日期的访问时间；单次补拉本身超过整个上限时，本次新写入的行不会被立即淘汰（限制不可达时记 warning 并放行）。
+- **拆股探测**：Schwab 历史K线为拆股复权（非分红复权）数据，一次拆股会重写该标的全部历史。标的首入缓存时记录最近一个完整封闭交易日的日线收盘价作锚点；之后每个 NY 日首次命中缓存前重取该日收盘比对（相对容差 1e-6），偏差即判定拆股——**清空该标的全部缓存**（所有 interval/extended）并重建锚点重新拉取；校验拉取失败则本次降级为纯透传（`X-Cache: BYPASS`），绝不误清。校验每标的每 NY 日至多一次。
+- **并发**：单 DuckDB 连接 + 线程锁串行化；锁绝不跨越 Schwab 网络调用；插入幂等（ON CONFLICT），并发重复补拉安全。
 
 ## 保活机制
 
@@ -187,4 +203,4 @@ mise run test    # 服务测试（等价于 uv run pytest -q）
 mise run check   # uv lock --check + ruff check/format + pytest
 ```
 
-测试关键哨兵：`tests/test_store.py` 用 `schwabdev.Tokens` 直接加载本服务写入的 token 库（锁 `schwabdev>=4,<5`，schema 兼容回归）；`tests/test_keepalive.py` 回归轮换后 `refresh_token_issued == now`、失败回滚、`invalid_grant` 链死亡快速失败与超时拉满周期路径；`tests/test_schwab_config.py` 回归保活周期上界校验；`tests/test_auth.py` 回归链死亡时 409 门放行与重授权复位 `chain_dead`。
+测试关键哨兵：`tests/test_store.py` 用 `schwabdev.Tokens` 直接加载本服务写入的 token 库（锁 `schwabdev>=4,<5`，schema 兼容回归）；`tests/test_keepalive.py` 回归轮换后 `refresh_token_issued == now`、失败回滚、`invalid_grant` 链死亡快速失败与超时拉满周期路径；`tests/test_schwab_config.py` 回归保活周期上界校验；`tests/test_auth.py` 回归链死亡时 409 门放行与重授权复位 `chain_dead`；`tests/test_cache.py` 回归 K 线缓存（HIT/PARTIAL/MISS/BYPASS、封闭时段边界、LRU 淘汰、拆股探测、purge 端点，注入时钟离线运行）。
