@@ -305,6 +305,11 @@ class StreamHub:
         self._consecutive_failures = 0
         #: ``loop.time()`` at which the current upstream run was started
         self._upstream_started_at: float | None = None
+        #: generation-scoped stop marker: the upstream instance currently being
+        #: torn down by ``_stop_upstream``. Its supervisor must treat its own
+        #: end as deliberate (no failure increment, no resync); cleared once
+        #: ``stop()`` completes so later give-ups count again (D2/D3).
+        self._stopping_upstream: schwabdev.StreamAsync | None = None
         #: set by shutdown(); nothing may revive the upstream afterwards
         self._shutdown_done = False
         self._resync_backoff_base = resync_backoff_base
@@ -540,8 +545,20 @@ class StreamHub:
 
     # ------------------------------------------------------------ upstream side
     def _upstream_running(self) -> bool:
-        """True when a library task exists and has not finished (give-up included)."""
-        return self._upstream is not None and self._task is not None and not self._task.done()
+        """True when a library task exists, has not finished, and is not being torn down.
+
+        A generation marked in ``_stopping_upstream`` counts as NOT running so
+        new demand during its (slow, real-world ~seconds) ``stop()`` await
+        spawns a fresh generation instead of sending ADDs to the doomed
+        instance where they would only be recorded and then wiped by
+        ``stop(clear_subscriptions=True)`` (D2). The stopping marker is
+        cleared when ``_stop_upstream`` finishes; the supervisor's ``finally``
+        uses it separately to skip the failure/resync path for a deliberate
+        stop.
+        """
+        if self._upstream is None or self._task is None or self._task.done():
+            return False
+        return self._upstream is not self._stopping_upstream
 
     def _ensure_upstream(self) -> None:
         """Start the upstream task if it is not running (needs a running loop).
@@ -621,10 +638,11 @@ class StreamHub:
 
         This supervisor therefore: starts the library, waits on its task (no
         busy-polling), classifies the outcome for logging, resets the backoff
-        ladder after a healthy run, clears the CURRENT handles, and schedules a
-        resync (backoff + jitter) while demand survives. ``_stop_upstream``
-        owns the clearing of ``_task``/``_upstream`` elsewhere; cleanup here
-        only fires when the handles are still this run's (stale-handle check).
+        ladder after a healthy run, clears the handles when they are still this
+        run's (stale-handle check), and schedules a resync (backoff + jitter)
+        while demand survives — but only for the CURRENT generation: a run
+        ended by a deliberate ``_stop_upstream`` (or superseded by a newer
+        generation) counts neither as a failure nor as remaining demand (D2/D3).
         """
         upstream = self._upstream
         assert upstream is not None
@@ -645,24 +663,34 @@ class StreamHub:
             crashed = True
             logger.error("stream upstream crashed: %s", e, exc_info=True)
         finally:
+            # D2/D3: a deliberate stop (idle teardown / shutdown) or a run
+            # superseded by a newer generation is neither a failure nor demand:
+            # no ladder increment, no resync from a stale generation.
+            deliberate_stop = cancelled or self._stopping_upstream is upstream or self._upstream is not upstream
             if (
                 self._upstream_started_at is not None
                 and self._loop is not None
                 and self._loop.time() - self._upstream_started_at >= RESYNC_HEALTHY_SECONDS
             ):
                 self._consecutive_failures = 0  # run was healthy; reset the backoff ladder
-            elif not cancelled:
+            elif not cancelled and not deliberate_stop:
                 self._consecutive_failures += 1  # give-up and crash both back off
+            is_current = self._upstream is upstream
             logger.info(
                 "stream upstream run ended (%s); subscriptions remain: %s",
-                "crashed" if crashed else "gave up / stopped",
-                bool(self._refs),
+                "crashed" if crashed else ("stopped deliberately" if deliberate_stop else "gave up"),
+                is_current and bool(self._refs),  # demand of NEWER generations is not this run's
             )
-            if self._upstream is upstream:  # stale handle check; _stop_upstream owns clearing
+            if is_current:
                 self._upstream = None
                 self._task = None
                 self._upstream_started_at = None
-            if self._refs and self._loop is not None and not self._loop.is_closed():
+            if (
+                self._refs
+                and self._loop is not None
+                and not self._loop.is_closed()
+                and is_current  # only the CURRENT generation may restart the upstream
+            ):
                 self._schedule_resync()
 
     def _schedule_resync(self) -> None:
@@ -746,11 +774,21 @@ class StreamHub:
 
     # ----------------------------------------------------------------- receive
     async def _receive(self, response) -> None:
-        """Receiver callback from schwabdev: fan each data entry out to matching listeners.
+        """Receiver callback from schwabdev: fan upstream entries out to listeners.
 
         Real schwabdev 4.0.0 hands the receiver the RAW ``recv()`` value —
         a JSON TEXT string from the websocket — with no ``json.loads`` inside
         the library, so decoding happens here (str vs dict both tolerated).
+
+        Live wire shape (captured against the real Schwab streamer): command
+        acknowledgements (LOGIN/ADD/UNSUBS/LOGOUT/...) arrive under the
+        TOP-LEVEL ``response`` array with ``content`` a DICT (``code: 0`` ==
+        success) — each entry is an ack by construction, so it is offered to
+        EVERY attached listener as a ``{"status": ...}`` frame. Market data
+        and snapshots arrive under ``data`` (a SUBS snapshot also carries
+        command ``SUBS`` under ``data``, hence the ACK_COMMANDS branch below
+        is kept for ``data``-key entries). ``notify`` heartbeats are ignored;
+        unexpected shapes are logged at debug and skipped, never raised.
         """
         if isinstance(response, (bytes, bytearray)):
             response = response.decode("utf-8", errors="replace")
@@ -761,9 +799,18 @@ class StreamHub:
                 logger.warning("stream upstream sent a non-JSON frame; dropped")
                 return
         if not isinstance(response, dict):
+            logger.debug("stream upstream frame is not a JSON object; skipped: %r", response)
             return
-        for entry in response.get("data", []):
+        # command acks (real wire): top-level `response` array -> status frames for everyone
+        for entry in response.get("response") or []:
             if not isinstance(entry, dict):
+                logger.debug("stream upstream response entry is not an object; skipped: %r", entry)
+                continue
+            for listener in list(self._listeners.values()):
+                listener.offer({"status": entry})
+        for entry in response.get("data") or []:
+            if not isinstance(entry, dict):
+                logger.debug("stream upstream data entry is not an object; skipped: %r", entry)
                 continue
             service = entry.get("service")
             command = entry.get("command")
@@ -812,8 +859,17 @@ class StreamHub:
         ``stop()`` joins the library task itself (bounded: a hung join surfaces
         as ``TimeoutError`` from ``wait_for`` and is logged); the supervisor
         task is then cancelled only as a fallback and awaited, so no streamer
-        task outlives this call. Sole owner of clearing ``_task``/``_upstream``
-        besides ``_run``'s stale-handle check.
+        task outlives this call.
+
+        D2: the stop is GENERATION-SCOPED. The handles are NOT cleared before
+        awaiting ``stop()`` (which can take seconds live): instead the
+        generation is marked stale via ``_stopping_upstream`` so (a) a
+        subscribe that lands during the await spawns a fresh generation
+        instead of attaching to the doomed one, and (b) this generation's
+        supervisor, once its task is cancelled/ended, neither increments the
+        failure ladder nor schedules a resync from stale refs. Only the task
+        belonging to THIS generation is cancelled as the fallback; handles are
+        handed over untouched when a newer generation already replaced them.
         """
         resync_task, self._resync_task = self._resync_task, None
         if resync_task is not None and not resync_task.done():
@@ -823,16 +879,28 @@ class StreamHub:
         if replay_task is not None and not replay_task.done():
             replay_task.cancel()
             await asyncio.gather(replay_task, return_exceptions=True)
-        task, self._task = self._task, None
-        upstream, self._upstream = self._upstream, None
-        self._upstream_started_at = None
-        if upstream is not None:
+        upstream = self._upstream
+        if upstream is None:
+            return  # nothing to stop (also idempotent for shutdown())
+        task = self._task
+        self._stopping_upstream = upstream  # mark this generation as being stopped (D2)
+        try:
             try:
                 await asyncio.wait_for(upstream.stop(clear_subscriptions=True), timeout=5)
             except Exception as e:  # noqa: BLE001 - shutdown best-effort
                 logger.warning("stopping stream upstream failed: %s", e)
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            # fallback: stop() should have ended the library task; the
-            # supervisor may still be between awaits — make sure nothing runs.
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                # fallback: stop() should have ended the library task; the
+                # supervisor may still be between awaits — make sure nothing
+                # runs for this generation.
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            # hands off newer-generation handles: a concurrent subscribe may
+            # already have spawned a fresh generation while stop() was awaited
+            if self._upstream is upstream:
+                self._upstream = None
+                self._task = None
+                self._upstream_started_at = None
+            if self._stopping_upstream is upstream:
+                self._stopping_upstream = None

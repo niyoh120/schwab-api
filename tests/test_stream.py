@@ -8,6 +8,10 @@
   only transmits when ``active``; recorded requests are replayed as ADDs by
   the task on login (the library's own behavior);
 - ``stop()`` ends the task (LOGOUT is modeled as a wire frame).
+- ack frames use the REAL wire shape (captured live against the Schwab
+  streamer): command acknowledgements arrive under the TOP-LEVEL ``response``
+  array with ``content`` a DICT (``code: 0`` == success); heartbeats arrive as
+  ``notify`` and must be ignored.
 
 ``test_real_streamasync_lifecycle`` drives the REAL ``schwabdev.StreamAsync``
 with only ``websockets.connect`` patched to an in-memory fake server.
@@ -18,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import threading
 
 import pytest
@@ -66,11 +71,25 @@ class FakeUpstream:
         await asyncio.sleep(0)  # one tick: "connect" latency (active starts False)
         if self._should_stop:
             return
-        # real wire order: the server answers LOGIN, then the library sets active
+        # real wire order: the server answers LOGIN, then the library sets active.
+        # REAL shape (captured live): acks live under the TOP-LEVEL `response`
+        # array and `content` is a dict (code 0 == success)
         await self.receiver(
-            {"data": [{"service": "ADMIN", "command": "LOGIN", "code": 1, "msg": "api.er.login.success"}]}
+            {
+                "response": [
+                    {
+                        "service": "ADMIN",
+                        "command": "LOGIN",
+                        "requestid": "1",
+                        "content": {"code": 0, "msg": "api.er.login.success"},
+                    }
+                ]
+            }
         )
         self.active = True  # real library: set after the LOGIN ack is received
+        # real wire: a {"notify": [...]} heartbeat arrives after login and must
+        # be ignored by the hub (no dispatch, no error, no listener frame)
+        await self.receiver({"notify": [{"heartbeat": "..."}]})
         # replay the recorded table as ADDs, exactly like schwabdev 4.0.0
         # (per field group, response awaited per request batch)
         for service, subs in self._subscriptions.items():
@@ -89,7 +108,20 @@ class FakeUpstream:
             await self._wake.wait()  # idle "recv"; stop() wakes us with no timer delay
 
     async def _ack(self, request: dict) -> None:
-        await self.receiver({"data": [{"service": request["service"], "command": request["command"], "code": 1}]})
+        # REAL wire shape (captured live): command acks arrive under the
+        # top-level `response` array, `content` is a dict, code 0 == success
+        await self.receiver(
+            {
+                "response": [
+                    {
+                        "service": request["service"],
+                        "command": request["command"],
+                        "requestid": str(request.get("requestid", 1)),
+                        "content": {"code": 0, "msg": f"{request['command']} command succeeded"},
+                    }
+                ]
+            }
+        )
 
     # -- request recording/sending (mirrors _record_request/send) --------------
     def _record_request(self, request: dict) -> None:
@@ -207,6 +239,18 @@ async def collect(listener, n: int, data_only: bool = False) -> list[dict]:
         if data_only and "status" in message:
             continue
         out.append(message)
+    return out
+
+
+def drain(listener) -> list[dict]:
+    """Everything currently queued for this listener, without waiting.
+
+    Hub ack frames are enqueued synchronously inside the awaited upstream
+    sends, so a drain right after ``subscribe``/``_receive`` sees all of them.
+    """
+    out = []
+    while not listener.queue.empty():
+        out.append(listener.queue.get_nowait())
     return out
 
 
@@ -580,6 +624,219 @@ def test_release_narrows_field_union_for_remaining_holders(hub, upstream):
     asyncio.run(scenario())
 
 
+def test_receive_delivers_live_response_array_acks_to_all_listeners(hub, upstream, caplog):
+    """D1 (HIGH): acks live under the TOP-LEVEL `response` array on the real wire.
+
+    Feeds the EXACT JSON captured live from the real Schwab streamer (UNSUBS
+    ack, dict content, string requestid) plus malformed shapes: every
+    ATTACHED listener gets one status frame per response entry regardless of
+    its subscriptions, the SUBS snapshot under `data` still dispatches as
+    before, `notify` heartbeats are ignored, and unexpected shapes are logged
+    and skipped instead of raising.
+    """
+
+    async def scenario():
+        a, b = hub.attach(), hub.attach()
+        await hub.subscribe(a, sub("LEVELONE_EQUITIES", "AAPL", "0,1"))
+        up = await wait_active(upstream)
+        await hub.subscribe(b, sub("LEVELONE_EQUITIES", "MSFT", "0"))
+        # subscribe() awaits the upstream send, so all ack frames are queued
+        # already: drain a (LOGIN + replay ADD + live ADD) and b (live ADD)
+        drain(a)
+        drain(b)
+        # exact live wire JSON (Debugger-verified against the real streamer)
+        await up.receiver(
+            '{"response":[{"service":"LEVELONE_EQUITIES","command":"UNSUBS","requestid":"3",'
+            '"content":{"code":0,"msg":"UNSUBS command succeeded"}}]}'
+        )
+        fa, fb = await collect(a, 1), await collect(b, 1)
+        for frame in (fa[0], fb[0]):  # acks reach EVERY listener, subscribed or not
+            assert frame["status"]["command"] == "UNSUBS"
+            assert frame["status"]["service"] == "LEVELONE_EQUITIES"
+            assert frame["status"]["content"] == {"code": 0, "msg": "UNSUBS command succeeded"}
+        # `data`-key entries keep the old behavior (SUBS snapshot arrives as a
+        # status frame because SUBS is an ACK_COMMAND; plain data dispatches)
+        await up.receiver(
+            json.dumps(
+                {
+                    "response": [{"service": "LEVELONE_FUTURES", "command": "SUBS", "requestid": "9", "content": {}}],
+                    "data": [
+                        {
+                            "service": "LEVELONE_EQUITIES",
+                            "command": "SUBS",
+                            "content": [{"key": "AAPL", "1": 1.0}],
+                        }
+                    ],
+                }
+            )
+        )
+        subs_status = await collect(a, 1)
+        assert subs_status[0]["status"]["command"] == "SUBS"
+        # the data-key SUBS snapshot is still delivered "as before": command SUBS
+        # is an ack command, so it arrives as a status frame (data branch)
+        snap = await collect(a, 1)
+        assert snap[0]["status"]["command"] == "SUBS"
+        assert snap[0]["status"]["service"] == "LEVELONE_EQUITIES"
+        # b got both SUBS acks too (response-key + data-key, broadcast to everyone)
+        assert [f["status"]["command"] for f in drain(b)] == ["SUBS", "SUBS"]
+
+        async def feed(payload):
+            """Drive one receiver call to completion (coroutine: yield to the loop)."""
+            await up.receiver(payload)
+
+        # notify heartbeats: ignored (no dispatch, no error, no listener frame);
+        # unexpected shapes: non-object response entries are logged at debug and
+        # skipped, never raised
+        with caplog.at_level(logging.DEBUG, logger="schwab_api.stream"):
+            await feed('{"notify":[{"heartbeat":"..."}]}')
+            await feed('{"response": [42, null, []]}')
+            await feed('{"data": ["nope", 3]}')
+            await feed('{"totally": "unknown"}')
+            await feed("[1, 2, 3]")
+            await feed("not-json-at-all")  # pre-existing path: logged at warning and dropped
+            # dict-content ack entries (even minimal ones) are delivered verbatim
+            await feed('{"response": [{"command": "X", "content": {"code": 5}}]}')
+        got = await collect(a, 1)
+        assert got[0]["status"] == {"command": "X", "content": {"code": 5}}  # verbatim, dict content intact
+        gotb = await collect(b, 1)
+        assert gotb[0]["status"] == {"command": "X", "content": {"code": 5}}
+        assert a.queue.empty() and b.queue.empty()  # none of the malformed shapes dispatched
+        weird = [r for r in caplog.records if r.levelno >= logging.WARNING and "non-JSON frame" not in r.getMessage()]
+        assert not weird  # everything unexpected was only debug-logged
+        await hub.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_stop_race_keeps_new_generation_alive_without_stale_resync(hub, upstream, monkeypatch, caplog):
+    """D2 (MED): the stop-generation race must not kill a concurrent subscribe.
+
+    Listener A's last unsubscribe blocks INSIDE ``upstream.stop()`` (gated);
+    while that await is parked, listener B subscribes. The OLD handles are
+    still in place, so B must attach to a fresh generation whose ADD reaches
+    the wire; the stale generation's supervisor must neither log
+    'subscriptions remain: True' nor schedule a spurious resync, and B keeps
+    receiving frames after the parked stop() finally completes.
+    """
+
+    class GatedStopUpstream(FakeUpstream):
+        """stop() parks on an Event, modeling the ~3.8s live LOGOUT/close join."""
+
+        gate: asyncio.Event
+
+        async def stop(self, clear_subscriptions: bool = True) -> None:
+            self.stopped = True
+            self.active = False
+            await GatedStopUpstream.gate.wait()  # park here while B subscribes
+            await super().stop(clear_subscriptions=clear_subscriptions)
+
+    async def scenario():
+        GatedStopUpstream.gate = asyncio.Event()
+        monkeypatch.setattr(stream_module.schwabdev, "StreamAsync", GatedStopUpstream)
+        caplog.set_level(logging.INFO, logger="schwab_api.stream")
+        a = hub.attach()
+        await hub.subscribe(a, sub("LEVELONE_EQUITIES", "AAPL", "0"))
+        old = await wait_active(GatedStopUpstream)
+        await collect(a, 2)  # LOGIN + ADD acks
+
+        stop_task = asyncio.create_task(hub.unsubscribe(a, "LEVELONE_EQUITIES", frozenset({"AAPL"})))
+        for _ in range(100):  # bounded: wait until unsubscribe is parked inside stop()
+            if old.stopped:
+                break
+            await asyncio.sleep(0)
+        assert old.stopped
+
+        b = hub.attach()
+        await hub.subscribe(b, sub("LEVELONE_EQUITIES", "MSFT", "0"))  # concurrent demand
+        new = await wait_active(GatedStopUpstream)
+        assert new is not old
+        await wire_commands(new, "LEVELONE_EQUITIES", 1)  # B's ADD landed on the new generation
+        await collect(b, 2)  # B got LOGIN + its ack from the live generation
+
+        GatedStopUpstream.gate.set()  # let the OLD generation's stop() finish
+        await stop_task
+        await asyncio.sleep(0.05)  # let the stale supervisor's finally run
+        assert hub._upstream is new  # B's upstream survived
+        assert new.stopped is False
+        assert new.active
+        remainders = [r for r in caplog.records if "subscriptions remain: True" in r.getMessage()]
+        assert not remainders  # THE BUG: the stale generation claimed demand
+        resyncs = [r for r in caplog.records if "resync in" in r.getMessage()]
+        assert not resyncs  # THE BUG: spurious resync scheduled by the stale generation
+        # B still receives data after the parked stop completed
+        await new.push({"service": "LEVELONE_EQUITIES", "command": "SubsEntry", "content": [{"key": "MSFT", "1": 1}]})
+        frame = await collect(b, 1, data_only=True)
+        assert frame[0]["content"][0]["key"] == "MSFT"
+        await hub.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_deliberate_idle_stops_do_not_climb_the_backoff_ladder(hub, upstream, monkeypatch):
+    """D3 (LOW): healthy idle stops must not increment `_consecutive_failures`.
+
+    Three full subscribe/detach cycles (each ends in a deliberate
+    ``upstream.stop()`` — the library task ends gracefully, NOT cancelled)
+    leave the ladder at zero, so the FIRST genuine failure retries after ~1s
+    (attempt 1, not 4). A genuine give-up WITH demand still increments.
+    """
+
+    class GaveUpUpstream(FakeUpstream):
+        async def start(self, receiver, ping_interval: int = 20, **kwargs) -> None:
+            self.receiver = receiver
+            self._task = asyncio.get_running_loop().create_task(self._run_streamer())
+            asyncio.get_running_loop().create_task(self._give_up_when_active())
+
+        async def _give_up_when_active(self) -> None:
+            for _ in range(1000):
+                if self.active or self._should_stop:
+                    break
+                await asyncio.sleep(0)
+            if self.active and not self._should_stop:
+                self._should_stop = True
+                self._wake.set()
+
+    monkeypatch.setattr(stream_module.schwabdev, "StreamAsync", GaveUpUpstream)
+    hub._resync_backoff_base = 0.01
+
+    async def scenario():
+        # three healthy client-close cycles: subscribe -> detach -> idle stop
+        for cycle in range(3):
+            listener = hub.attach()
+            await hub.subscribe(listener, sub("LEVELONE_EQUITIES", "AAPL", "0"))
+            up = await wait_active(GaveUpUpstream)
+            await wire_commands(up, "LEVELONE_EQUITIES", 1)
+            await hub.detach(listener)
+            for _ in range(200):
+                if up.stopped and hub._upstream is None:
+                    break
+                await asyncio.sleep(0)
+            assert up.stopped
+            await asyncio.sleep(0.01)  # let the supervisor's finally run
+        assert hub._consecutive_failures == 0  # THE BUG: idle stops climbed the ladder
+
+        # a genuine give-up WITH demand remaining increments the ladder and
+        # the armed resync restarts onto a fresh instance
+        listener = hub.attach()
+        await hub.subscribe(listener, sub("LEVELONE_EQUITIES", "AAPL", "0"))
+        up = await wait_active(GaveUpUpstream)
+        await wire_commands(up, "LEVELONE_EQUITIES", 1)
+        for _ in range(200):
+            if up._should_stop and hub._upstream is None:
+                break
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)  # let the supervisor's finally arm the resync
+        assert hub._consecutive_failures >= 1  # give-up counts
+        for _ in range(200):  # bounded: the restart must fire without a new subscribe()
+            if len(GaveUpUpstream.instances) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(GaveUpUpstream.instances) >= 2
+        await hub.shutdown()
+
+    asyncio.run(scenario())
+
+
 # ---- endpoints --------------------------------------------------------------
 
 
@@ -660,7 +917,9 @@ def test_websocket_sub_unsub_and_frames(app, upstream):
             assert hub_status(app)["subscriptions"] == 2
 
             ws.send_text(json.dumps({"action": "unsub", "service": "LEVELONE_EQUITIES", "keys": "AAPL"}))
-            assert json.loads(ws.receive_text())["status"]["command"] == "UNSUBS"
+            unsubs_frame = json.loads(ws.receive_text())
+            assert unsubs_frame["status"]["command"] == "UNSUBS"
+            assert unsubs_frame["status"]["content"] == {"code": 0, "msg": "UNSUBS command succeeded"}  # REAL shape
             assert ("LEVELONE_EQUITIES", "UNSUBS") in up.commands()
             assert hub_status(app)["subscriptions"] == 1
     assert hub_status(app)["listeners"] == 0
@@ -980,15 +1239,28 @@ class FakeWire:
         payload_obj = json.loads(payload)
         self.frames.append(payload_obj)
         self.server.frames.append(payload_obj)
-        # answer each LOGIN/ADD so the library task reaches its recv loop;
-        # frames arrive either direct ({command}) or batched ({requests: [...]})
+        # answer each LOGIN/ADD with the REAL wire shape (captured live): acks
+        # under the top-level `response` array, `content` a dict, code 0 ==
+        # success; frames arrive either direct ({command}) or batched
+        # ({requests: [...]})
         requests = payload_obj.get("requests", [payload_obj])
         for request in requests:
             command = request.get("command")
             if command == "LOGIN":
                 await self.server.reply(self.server.login_response())
             elif command in ("ADD", "SUBS"):
-                await self.server.reply({"response": [{"service": request["service"], "command": command, "code": 1}]})
+                await self.server.reply(
+                    {
+                        "response": [
+                            {
+                                "service": request["service"],
+                                "command": command,
+                                "requestid": str(request.get("requestid", 1)),
+                                "content": {"code": 0, "msg": f"{command} command succeeded"},
+                            }
+                        ]
+                    }
+                )
 
     async def recv(self) -> str:
         # bound the wait: a reply the task never sends must fail the test, not hang it
@@ -1057,7 +1329,17 @@ class FakeStreamerServer:
         return self.wire
 
     def login_response(self) -> dict:
-        return {"service": "ADMIN", "command": "LOGIN", "code": 1, "msg": "api.er.login.success"}
+        # REAL shape (captured live): top-level `response` array, dict content
+        return {
+            "response": [
+                {
+                    "service": "ADMIN",
+                    "command": "LOGIN",
+                    "requestid": "1",
+                    "content": {"code": 0, "msg": "api.er.login.success"},
+                }
+            ]
+        }
 
     async def reply(self, response: dict) -> None:
         await self._reply_queue.put(json.dumps(response))
@@ -1132,10 +1414,11 @@ def test_real_streamasync_lifecycle(monkeypatch):
         add = next(r for r in server.wire_requests if r.get("command") == "ADD")
         assert add["parameters"]["keys"] == "AAPL" and add["parameters"]["fields"] == "0,1"
         assert real.active and hub.status()["connected"]
-        # server pushes a data frame; the receiver must decode + dispatch it
+        # server pushes a data frame in the REAL shape (data key only) plus a
+        # notify heartbeat; the heartbeat must be ignored, the data dispatched
         await server.reply(
             {
-                "response": [{"service": "LEVELONE_EQUITIES", "command": "SubsEntry", "code": 0}],
+                "notify": [{"heartbeat": "..."}],
                 "data": [
                     {
                         "service": "LEVELONE_EQUITIES",
@@ -1147,6 +1430,7 @@ def test_real_streamasync_lifecycle(monkeypatch):
         )
         frame = await collect(listener, 1, data_only=True)  # data frame dispatched
         assert frame[0]["content"][0]["key"] == "AAPL" and frame[0]["content"][0]["1"] == 123.4
+        assert listener.queue.empty()  # the notify heartbeat produced no listener frame
         server_task.cancel()
         # shutdown: LOGOUT reaches the wire; no library task survives
         await hub.shutdown()
@@ -1242,7 +1526,7 @@ def test_real_streamasync_restart_replays_subscriptions(monkeypatch):
         # end to end: a data frame on the restarted connection reaches the listener
         await server.reply(
             {
-                "response": [{"service": "LEVELONE_EQUITIES", "command": "SubsEntry", "code": 0}],
+                "notify": [{"heartbeat": "..."}],
                 "data": [
                     {"service": "LEVELONE_EQUITIES", "command": "SubsEntry", "content": [{"key": "AAPL", "1": 99.5}]}
                 ],

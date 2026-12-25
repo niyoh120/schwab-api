@@ -14,7 +14,16 @@ that client holds)::
 
     {"service": "LEVELONE_EQUITIES", "command": "SubsEntry",
      "content": [{"key": "AAPL", "1": 210.1, "2": 210.2}]}
-    {"status": {"service": "ADMIN", "command": "LOGIN", "code": 1, "msg": "api.er.login.success"}}
+    {"status": {"service": "ADMIN", "command": "LOGIN", "requestid": "1",
+                "content": {"code": 0, "msg": "api.er.login.success"}}}
+
+Status frames carry the upstream acknowledgement verbatim. On the real Schwab
+streamer, command acks (LOGIN/ADD/UNSUBS/LOGOUT; ``code: 0`` means success)
+arrive under the TOP-LEVEL ``response`` array with ``content`` a dict, and the
+hub broadcasts each entry to every attached listener. ``data``-key entries carry
+market data (and the SUBS snapshot, which — command ``SUBS`` being an ack
+command — is surfaced as a status frame). ``notify`` heartbeats are ignored;
+unexpected frame shapes are logged (debug) and skipped.
 
 SSE frames are plain ``data:`` lines with a JSON body (no ``event:`` field); a
 ``: ping`` comment line is sent every ``SSE_HEARTBEAT_SECONDS`` to keep idle
