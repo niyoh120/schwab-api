@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from .store import TokenRow, now_utc
+from .stream import StreamHub
 
 if TYPE_CHECKING:
     from .client import ClientManager
@@ -123,7 +124,9 @@ def refresh_token_alive(row: TokenRow, now: datetime.datetime | None = None) -> 
     return row.refresh_token_issued + REFRESH_TOKEN_TTL > now
 
 
-def status_payload(config: "Config", store: "TokenStore", runtime: "RuntimeState | None") -> dict:
+def status_payload(
+    config: "Config", store: "TokenStore", runtime: "RuntimeState | None", stream: dict | None = None
+) -> dict:
     """Token/keepalive state for ``GET /api/v1/status`` and the auth UI."""
     now = now_utc()
     # 未认证 / store 读取失败时不带链时间，但 chain_meta_missing 必须始终存在：
@@ -144,6 +147,7 @@ def status_payload(config: "Config", store: "TokenStore", runtime: "RuntimeState
         "callback_url": config.callback_url,
         "chain_meta_missing": True,  # 有 token 且有元数据时被 _chain_payload 覆盖
         "keepalive": keepalive,
+        "stream": stream if stream is not None else StreamHub.idle_status(),
     }
     try:
         row = store.read()

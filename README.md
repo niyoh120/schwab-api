@@ -56,7 +56,7 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 | `SCHWAB_TOKENS_ENCRYPTION` | 空 | 可选 Fernet key，token 落盘加密（`enc:` 前缀，与 schwabdev 兼容） |
 | `SCHWAB_HOST` | `127.0.0.1` | 监听地址；容器内运行需设 `0.0.0.0`，对外暴露面由端口映射限制 |
 | `SCHWAB_PORT` | `8010` | 监听端口 |
-| `SCHWAB_API_KEY` | 空 | 可选；设置后 9 个数据接口要求 `X-API-Key` 头，auth/status/health 豁免 |
+| `SCHWAB_API_KEY` | 空 | 可选；设置后 9 个数据接口与 2 个流式接口要求 `X-API-Key` 头，auth/status/health 豁免 |
 | `SCHWAB_KEEPALIVE_INTERVAL_HOURS` | `0.4` | 保活轮换周期（小时）；上限 0.4，配置更长会在启动时报错（Schwab 拒绝空闲超过 ~30min 的 refresh token，实测 12h 周期首次轮换即 `invalid_grant`） |
 
 ## API
@@ -76,6 +76,35 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 | `GET /api/v1/market/hours?markets=&date=` | 开休市安排，markets 逗号分隔 |
 
 未认证时数据接口返回 **503**；Schwab 侧错误原样透传状态码与 body；schwabdev 参数校验失败返回 422。
+
+### 实时流接口（WebSocket 推送：SSE + WebSocket 双通道）
+
+两条通道共用**一条**到 Schwab Streamer 的上游连接和一张引用计数订阅表：多个下游订阅同一 `(service, key)` 只向上游 ADD 一次，最后一个持有者离开才 UNSUBS；无人订阅时上游连接自动拆除，第一个订阅到来时再懒启动（未认证时同 REST 返回 503）。同一 `(service, key)` 向上游按所有持有者请求的字段并集订阅，某个持有者离开后按剩余持有者的并集重新 ADD 收窄，下游推帧时也按各连接自己的字段集裁剪。上游意外断开而仍有订阅时自动重连并重放订阅表。
+
+| 端点 | 传输 | 订阅方式 | 适用 |
+|---|---|---|---|
+| `GET /api/v1/stream?service=&keys=&fields=` | SSE | query 参数，连接期固定 | 浏览器 `EventSource` 零代码、自动重连、穿透代理最稳 |
+| `GET /api/v1/stream/ws` | WebSocket | 连接后发 JSON，可动态增删 | 需要运行时改订阅 / 多 service 的客户端 |
+
+校验顺序：`X-API-Key`（401）→ query 参数（422）→ Schwab token 状态（503，同 REST）→ 建立事件流；所有可拒绝的错误都在 `text/event-stream` 响应头发出**之前**以 HTTP 状态码返回。
+
+- `service` ∈ `LEVELONE_EQUITIES LEVELONE_OPTIONS LEVELONE_FUTURES LEVELONE_FUTURES_OPTIONS LEVELONE_FOREX NYSE_BOOK NASDAQ_BOOK OPTIONS_BOOK CHART_EQUITY CHART_FUTURES SCREENER_EQUITY SCREENER_OPTIONS ACCT_ACTIVITY TIMESCALE_EQUITY`；`keys` 逗号分隔（`ACCT_ACTIVITY` 省略 keys）；`fields` 逗号分隔字段 id，语义见 Schwab Streamer 文档（如 LEVELONE_EQUITIES `0`=symbol `1`=bid `2`=ask `3`=last）。
+- SSE 首帧 `data: {"subscribed": {...}}` 回显订阅，之后每帧 `data:` 为一条 JSON；每 15s 发 `: ping` 注释行保活；响应带 `X-Accel-Buffering: no` 防代理缓冲。
+- WebSocket 消息（客户端 → 服务）：`{"action":"sub","service":"LEVELONE_EQUITIES","keys":"AAPL,MSFT","fields":"0,1,2,3"}` / `{"action":"unsub","service":"LEVELONE_EQUITIES","keys":"AAPL"}`；非法请求回 `{"error": "..."}`，不断连。
+- 两通道推给下游的帧格式完全相同：数据帧 `{"service", "command", "content": [ {key, ...字段} ]}`（只含该客户端订阅的 key，且只含其 fields 集合内的字段），订阅/登录回执为状态帧 `{"status": {service, command, code, msg}}`。
+- 边界：每连接 ≤200 个 key；下游消费过慢（队列达到 1000 后再有一帧）会被断开（WS close code 4419），不拖累其他客户端；`X-API-Key` 错误的 WS 完成握手后以 close code 4401 拒绝。上游停止且仍有订阅时，按指数退避自动重连（1s 起翻倍，每次延迟在半步与整步之间取随机值，抖动后上限仍为 120s；稳定运行 ~90s 后重置；连续失败即使 token 仍缺失也会持续按梯子重试，token 恢复后自动接通），`GET /api/v1/status` 的 `stream` 字段暴露 `state`（`idle` 无人订阅 / `connecting` 建立中 / `connected` 流式传输中 / `backoff` 退避重连等待）与 `connected / listeners / subscriptions`。上游生命周期遵循 schwabdev 4.0.0 真实契约：`start()` 仅派发库任务并立即返回，库任务自行完成连接/LOGIN/订阅表重放与自带重连（服务端优雅关闭 close code 1000 或 streamer-info 不可用会让库任务结束；异常断连由库在同一实例上约 2s 后自行重连恢复，hub 无感知）；hub 等待该任务以区分"放弃"与"崩溃"，重启时在全新实例上重放聚合订阅表，关闭时先 LOGOUT（token 仍有效）再收尾任务。
+
+```bash
+# SSE
+curl -N 'http://127.0.0.1:8010/api/v1/stream?service=LEVELONE_EQUITIES&keys=AAPL,MSFT&fields=0,1,2,3'
+
+# WebSocket（python）
+import json, websockets
+async with websockets.connect('ws://127.0.0.1:8010/api/v1/stream/ws') as ws:
+    await ws.send(json.dumps({'action': 'sub', 'service': 'ACCT_ACTIVITY', 'fields': '0,1,2,3'}))
+    async for raw in ws:
+        print(json.loads(raw))
+```
 
 ### 运维接口（免 API key）
 
@@ -105,6 +134,7 @@ OAuth code 落在浏览器地址栏，走人工复制，无需任何公网入口
 - Schwab REST 全局限流 **120 req/min**（schwabdev 对 GET 内置 429/5xx 重试）。
 - 期权链不设防时会触发 Schwab "Body buffer overflow"，大链（如 SPY）务必带 `dte`/`strike_count`/`range` 过滤。
 - movers 仅盘中有效；指数报价需 `indicative=true`，且 Schwab 符号体系有差异（如 `$SPX.X`）。
+- Streamer 订阅有配额（Schwab 文档：每连接约 5000 个 symbol 级订阅）；本服务按 `(service, key)` 去重后再向上游订阅，配额消耗只看去重后的数量。
 
 ## 数据质量评估
 

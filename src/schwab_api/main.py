@@ -18,6 +18,8 @@ from .client import ClientManager
 from .config import Config
 from .keepalive import RuntimeState, run_loop
 from .store import TokenStore
+from .stream import StreamHub
+from .stream_api import router as stream_router
 from .ui import router as ui_router
 
 logger = logging.getLogger(__name__)
@@ -43,15 +45,20 @@ def create_app(config: Config | None = None, store: TokenStore | None = None) ->
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            # 上游 streamer 先于 keepalive 关闭：LOGOUT 要用还有效的 token。
+            await app.state.stream_hub.shutdown()
 
     app = FastAPI(title="schwab-api", version=__version__, lifespan=lifespan)
     app.state.config = config
     app.state.store = store
     app.state.clients = ClientManager(config, store)
     app.state.runtime = RuntimeState()
+    # 懒启动：只有第一个下游订阅到来时才连 Schwab streamer。
+    app.state.stream_hub = StreamHub(lambda: app.state.clients)
 
     app.include_router(auth_router)
     app.include_router(api_router)
+    app.include_router(stream_router)
     app.include_router(ui_router)
 
     @app.get("/healthz", tags=["ops"])
@@ -63,7 +70,7 @@ def create_app(config: Config | None = None, store: TokenStore | None = None) ->
 
     @app.get("/api/v1/status", tags=["ops"])
     def status(request: Request) -> dict:
-        return status_payload(config, store, request.app.state.runtime)
+        return status_payload(config, store, request.app.state.runtime, request.app.state.stream_hub.status())
 
     return app
 
