@@ -17,6 +17,6 @@ RUN uv sync --frozen --no-dev
 EXPOSE 8010
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get("SCHWAB_PORT", "8010")}/healthz', timeout=3)" || exit 1
+  CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"SCHWAB_PORT\", \"8010\")}/healthz', timeout=3)" || exit 1
 
 CMD ["/app/.venv/bin/python", "-m", "schwab_api.main"]
